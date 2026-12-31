@@ -1,7 +1,14 @@
 const SUBMIT_API='https://roxiv-submissions.zetazeta176.chatgpt.site/api',MODERATED=false;
 // Local papers retain their mathematical markup. Publication metadata is always plain text.
 const localPapers = window.preprints.slice();
-let papers = localPapers.slice();
+let papers = [];
+const localByID=new Map(localPapers.map(p=>[p.id,p]));
+const versionHistories=new Map();
+let shownPaper=null, lookupID='';
+const latestFor=id=>papers.find(p=>p.id===id);
+const versionID=p=>p.id+'v'+p.version;
+const versionRoute=p=>'#/abs/'+versionID(p);
+const updateRoute=p=>'#/status'+(p?'?id='+p.id:'');
 const archiveSubjects = new Map([
  ['Partial differential equations','偏微分方程'], ['Fluid dynamics','流体力学'],
  ['Analysis','分析学'], ['Geometry and topology','几何与拓扑'],
@@ -15,6 +22,10 @@ function catalogText(value,max){
 function catalogEntry(raw){
  if(!raw || typeof raw.id!=='string' || !/^\d{4}\.\d{4,10}$/.test(raw.id))return;
  if(typeof raw.posted!=='string'||!/^\d{4}-\d\d-\d\d$/.test(raw.posted)||!Number.isFinite(Date.parse(raw.posted)))return;
+ const version=raw.version===undefined?1:Number(raw.version);
+ if(!Number.isSafeInteger(version)||version<1||version>999999999)return;
+ if(version===1&&localByID.has(raw.id))return localByID.get(raw.id);
+ const note=catalogText(raw.note,2000);
  const pages=Number(raw.pages);
  if(!Number.isInteger(pages)||pages<1||pages>150)return;
  const {id,posted}=raw;
@@ -25,8 +36,8 @@ function catalogEntry(raw){
  const keys=[...new Set(line(raw.keywords,300).split(/[,，;；]/).map(s=>s.trim()).filter(Boolean))].slice(0,30);
  const summary=body.replace(/\s+/g,' '),cut=Array.from(summary);
  const excerpt=cut.length<230?summary:cut.slice(0,226).join('').replace(/\s+\S{0,15}$/,'')+'…';
- return {community:true,id,version:1,posted,pages,title,zhTitle:title,author,
-   file:SUBMIT_API+'/papers/'+id,citeKey:'RoXiv'+id.replace('.',''),
+ return {community:true,id,version,note,posted,pages,title,zhTitle:title,author,
+   file:SUBMIT_API+'/papers/'+id+'v'+version,citeKey:'RoXiv'+id.replace('.','')+'v'+version,
    topics:[[subject,archiveSubjects.get(subject)||subject]],keywords:keys.map(k=>[k,k]),
    summary:[excerpt,excerpt],abstract:[body,body],abstractEnd:[],msc:[],contents:[]};
 }
@@ -47,26 +58,67 @@ function loadPapers(){
      for(const raw of payload.papers){
        const p=catalogEntry(raw);
        if(!p){partialCatalog=true;continue}
-       if(!archive.has(p.id))archive.set(p.id,p);
+       if((archive.get(p.id)?.version||0)<p.version)archive.set(p.id,p);
      }
      papers=[...archive.values()];
+     for(const [id,h] of versionHistories){
+       if(archive.get(id)?.version!==h.latest||h.phase==='error')versionHistories.delete(id);
+     }
      catalogState='ready';
-   }catch{catalogState='offline'}
+   }catch{catalogState='offline';if(!papers.length)papers=localPapers.slice()}
    finally{clearTimeout(timeout)}
  })().then(()=>{
    catalogFetch=null;
    if(view==='archive'||view==='saved'){renderFilters();results()}
-   else if(view==='lookup')route(false);
+   else if(view==='lookup'||view==='paper')route(false);
+   else if(view==='reader'&&reader?.p&&(latestFor(reader.p.id)?.version!==reader.latest||reader.state!==catalogState))route(false);
  });
  if(view==='archive'||view==='saved'){results()}
  else if(view==='lookup')paperLookup();
  return catalogFetch;
 }
+// Authoritative latest versions live in the catalog. Fetch the full history
+// only for a multi-version detail page or an older version-specific link.
+function ensureHistory(latest){
+ const id=latest.id;
+ const known=versionHistories.get(id);
+ if(known?.latest===latest.version)return known;
+ const editions=new Map([[latest.version,latest]]);
+ if(localByID.has(id))editions.set(1,localByID.get(id));
+ const h={latest:latest.version,editions,phase:latest.version===1?'ready':'loading'};
+ versionHistories.set(id,h);
+ if(h.phase==='ready')return h;
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),40000);
+ h.pending=(async()=>{
+  try{
+   const response=await fetch(SUBMIT_API+'/papers/'+id,{cache:'no-store',credentials:'omit',signal:ctl.signal});
+   if(!response.ok)throw Error();
+   const data=await response.json();
+   if(!Array.isArray(data?.versions))throw Error();
+   for(const raw of data.versions){
+    const v=catalogEntry(raw);
+    if(v&&v.id===id&&v.version<h.latest&&!editions.has(v.version))editions.set(v.version,v);
+   }
+   h.phase=editions.size===h.latest?'ready':'error';
+  }catch{h.phase='error'}
+  finally{clearTimeout(timer)}
+ })().then(()=>{
+  if(versionHistories.get(id)!==h)return;
+  if(view==='lookup'&&lookupID===id)route(false);
+  else if(view==='paper'&&shownPaper?.id===id){
+   const panel=$('#revisionList');
+   if(panel)panel.innerHTML=versionRows(shownPaper,h);
+  }
+ });
+ return h;
+}
 function paperLookup(){
- const loading=catalogState==='loading',error=catalogState==='offline'||partialCatalog;
- const title=loading?l('Loading preprint…','正在加载论文…'):error?l('Could not load this preprint','论文暂时无法加载'):l('This preprint is unavailable','这篇论文当前未公开');
- const hint=error?l('Check your connection and try again.','请检查网络连接后重试。'):l('Check the paper ID. Only published papers appear in the archive.','请核对论文编号。论文库仅展示已公开的论文。');
- $('#main').innerHTML=`<section class="wrap subpage"><a class="back" href="#/">${ic('left',16)}${l('All papers','全部论文')}</a><div role="status" class="empty">${ic('book',28)}<h2>${title}</h2>${loading?'':`<p>${hint}</p><button data-action="retryCatalog" class="button">${l('Try again','重试')}</button>`}</div></section>`;
+ const phase=versionHistories.get(lookupID)?.phase;
+ const loading=catalogState==='loading'||phase==='loading',error=catalogState==='offline'||partialCatalog||phase==='error';
+ const title=loading?l('Loading preprint…','正在加载论文…'):error?l('Could not load this preprint','论文暂时无法加载'):l('This version is unavailable','此版本当前未公开');
+ const hint=error?l('Check your connection and try again.','请检查网络连接后重试。'):l('Check the paper ID and version. Only published papers appear in the archive.','请核对论文编号和版本。论文库仅展示已公开的论文。');
+ const latest=latestFor(lookupID);
+ $('#main').innerHTML=`<section class="wrap subpage"><a class="back" href="#/">${ic('left',16)}${l('All papers','全部论文')}</a><div role="status" class="empty">${ic('book',28)}<h2>${title}</h2>${loading?'':`<p>${hint}</p>${latest?`<a class="button" href="${paperRoute(latest)}">${l('Latest version','最新版本')} · v${latest.version}</a> `:''}<button data-action="retryCatalog" class="button">${l('Try again','重试')}</button>`}</div></section>`;
 }
 function catalogNote(){
  if(catalogState==='loading')return '';
@@ -106,7 +158,7 @@ const l=(en,cn)=>zh?cn:en, loc=a=>a[zh?1:0];
 let query='',sortMode='new',topic='',year='',filterOpen=false,previous='/',view='archive',toastTimer,citing=null;
 const doc=document.documentElement;
 function date(p){return new Intl.DateTimeFormat(l('en-GB','zh-CN'),{year:'numeric',month:'short',day:'numeric',timeZone:'UTC'}).format(new Date(p.posted+'T00:00:00Z'))}
-const idLabel=p=>'RoXiv:'+p.id, paperRoute=p=>'#/abs/'+p.id, readerRoute=(p,page=1)=>'#/pdf/'+p.id+'/'+page;
+const idLabel=p=>'RoXiv:'+p.id, paperRoute=p=>'#/abs/'+p.id, readerRoute=(p,page=1)=>'#/pdf/'+versionID(p)+'/'+page;
 const theme=()=>doc.dataset.theme==='dark';
 function toast(s){
  clearTimeout(toastTimer);$('#toast').textContent=s;$('#toast').classList.add('show');
@@ -115,16 +167,16 @@ function toast(s){
 function shell(){
  doc.lang=l('en','zh-CN');
  $('.skip').textContent=l('Skip to content','跳至正文');
- const nav=[['archive','/',l('Archive','论文库')],['saved','/saved',l('Saved','收藏')],['about','/about',l('About','关于')]];
+ const nav=[['archive','/',l('Archive','论文库')],['saved','/saved',l('Saved','收藏')],['about','/about',l('About','关于')],['status',updateRoute(shownPaper).slice(1),l('Update','更新论文')]];
  $('#nav').innerHTML=nav.map(([x,h,t])=>`<a href="#${h}" ${view===x||x==='archive'&&view==='paper'?'aria-current="page"':''}>${t}</a>`).join('')+
    `<a class="nav-submit" href="#/submit" ${view==='submit'?'aria-current="page"':''}>${ic('submitPaper',16)}${l('Submit paper','投稿')}</a>`;
  $('#tools').innerHTML=`<button class="language" data-action="language" ${label(l('切换至中文','Switch to English'))}>${ic('globe',18)}${l('中文','EN')}</button><button data-action="theme" class="iconbtn" ${label(theme()?l('Light mode','浅色模式'):l('Dark mode','深色模式'))}>${ic(theme()?'sun':'moon',20)}</button>`;
- $('#footer').innerHTML=`<div class="wrap foot-inner"><span>RoXiv · ${l('Mathematical preprints','数学预印本')}</span><nav class="foot-links"><a href="#/about">${l('About RoXiv','关于 RoXiv')}</a><a href="#/status">${l('Submission status','投稿进度')}</a><a href="#/manage">${l('Editor access','编辑入口')}</a></nav></div>`;
+ $('#footer').innerHTML=`<div class="wrap foot-inner"><span>RoXiv · ${l('Mathematical preprints','数学预印本')}</span><nav class="foot-links"><a href="#/about">${l('About RoXiv','关于 RoXiv')}</a><a href="${updateRoute(shownPaper)}">${l('Update or withdraw','更新或撤回论文')}</a><a href="#/manage">${l('Editor access','编辑入口')}</a></nav></div>`;
 }
 const titleFor=p=>zh?p.zhTitle:p.title;
 function saveLabel(p){return saved.has(p.id)?l('Remove from saved','取消收藏'):l('Save paper','收藏论文')}
 function saveBtn(p){return `<button class="iconbtn save" data-action="save" aria-pressed="${saved.has(p.id)}" ${label(saveLabel(p))}>${ic('bookmark',23)}</button>`}
-function meta(p){return `<div class="meta"><a class="identifier" href="${paperRoute(p)}">${idLabel(p)}<span>v${p.version}</span></a><i></i><time datetime="${p.posted}">${date(p)}</time><i></i><span>${p.pages}${l(' pages',' 页')}</span></div>`}
+function meta(p){return `<div class="meta"><a class="identifier" href="${versionRoute(p)}">${idLabel(p)}<span>v${p.version}</span></a><i></i><time datetime="${p.posted}">${date(p)}</time><i></i><span>${p.pages}${l(p.pages===1?' page':' pages',' 页')}</span></div>`}
 function downloadURL(p){return esc(p.file+'.pdf'+(p.community?'?download=1':''))}
 function actions(p,detail=false){return `<div class="actions">
  <a href="${readerRoute(p)}" class="button primary">${ic('pdf',17)}${l('Read PDF','阅读 PDF')}</a>
@@ -192,7 +244,7 @@ function results(){
  const q=query.toLowerCase().trim().split(/\s+/).filter(Boolean),isSaved=view==='saved';
  const matches=papers.filter(p=>{
  if(isSaved&&!saved.has(p.id)||year&&!p.posted.startsWith(year)||topic&&!p.topics.some(a=>a[0]===topic))return false;
- const hay=[p.title,p.zhTitle,p.author,p.posted,idLabel(p),'v'+p.version,...p.msc,...p.topics.flat(),...p.keywords.flat(),...p.summary,...p.abstract,...p.abstractEnd,...p.contents.flat()].join(' ').replace(/<[^>]*>/g,'').replace(/&lt;/g,'<').toLowerCase();
+ const hay=[p.title,p.zhTitle,p.author,p.posted,idLabel(p),versionID(p),p.note||'','v'+p.version,...p.msc,...p.topics.flat(),...p.keywords.flat(),...p.summary,...p.abstract,...p.abstractEnd,...p.contents.flat()].join(' ').replace(/<[^>]*>/g,'').replace(/&lt;/g,'<').toLowerCase();
  return q.every(w=>hay.includes(w))}).sort((a,b)=>sortMode==='title'?a.title.localeCompare(b.title):sortMode==='new'?(b.posted.localeCompare(a.posted)||b.id.localeCompare(a.id)):(a.posted.localeCompare(b.posted)||a.id.localeCompare(b.id)));
  const noSaved=isSaved&&!saved.size;
  $('#count').textContent=matches.length;
@@ -201,6 +253,50 @@ function results(){
  const failed=catalogState==='offline'&&!noSaved;
  $('#results').innerHTML=matches.length?matches.map(card).join(''):waiting?`<div class="empty"><p>${l('Checking the archive…','正在查询论文库…')}</p></div>`:failed&&!query&&!year&&!topic?'':`<div class="empty">${ic(noSaved?'bookmark':'search',30)}<h3>${noSaved?l("No saved papers yet","还没有收藏论文"):l("No papers found","未找到匹配论文")}</h3><p>${noSaved?l("Select the bookmark on a paper to keep it here.","点击论文旁的书签，即可将其保存在这里。"):l("Try a different title, keyword, or archive ID.","请尝试其他标题、关键词或论文编号。")}</p>${noSaved?`<a href="#/" class="button">${l('Browse the archive','浏览论文库')}</a>`:`<button class="button" data-action="reset">${l('Clear search and filters','清空搜索与筛选')}</button>`}</div>`;
  $('[data-action=clear]').hidden=!query;$('.searchbox kbd').hidden=!!query;
+}
+function editionNotice(p,reading=false){
+ const latest=latestFor(p.id);
+ if(!latest)return '';
+ const older=p.version<latest.version;
+ if(!older&&catalogState==='ready'&&!partialCatalog)return '';
+ const prefix=older?l('You’re reading an earlier version','正在阅读旧版本')+' · v'+p.version:
+    l('Could not check for newer versions.','暂时无法确认是否有更新版本。');
+ const action=older?`<a href="${reading?readerRoute(latest):paperRoute(latest)}">${l('Open latest','查看最新版')} v${latest.version}${ic('right',15)}</a>`:
+    `<button data-action="retryCatalog">${l('Try again','重试')}</button>`;
+ return `<div class="edition-notice" role="status"><span>${prefix}</span>${action}</div>`;
+}
+function versionRows(p,h){
+ const rows=[...h.editions.values()].sort((a,b)=>b.version-a.version).map(v=>{
+   const current=p.version===v.version,isLatest=h.latest===v.version&&catalogState==='ready'&&!partialCatalog;
+   const badge=isLatest?l('Latest','最新版'):current?l('Viewing','当前阅读'):'';
+   const note=v.note||(v.version===1?l('First submission','首次投稿'):l('Revised manuscript','修订稿'));
+   const tag='v'+v.version;
+   return `<li class="revision-row${current?' revision-shown':''}">
+    <a class="revision-key" href="${versionRoute(v)}" ${current?'aria-current="page"':''} ${label(l('View version ','查看版本 ')+tag)}>${tag}</a>
+    <a class="revision-info" href="${versionRoute(v)}">
+      <time datetime="${v.posted}">${date(v)}</time><span>${v.pages}${l(v.pages===1?' page':' pages',' 页')}</span>
+      ${badge?`<b>${badge}</b>`:''}
+    </a>
+    <div class="revision-tools">
+     <a href="${readerRoute(v)}" ${label(l('Read PDF','阅读 PDF')+' · '+tag)}>${ic('book',17)}</a>
+     <a href="${downloadURL(v)}" download rel="noopener" ${label(l('Download PDF','下载 PDF')+' · '+tag)}>${ic('download',17)}</a>
+     <button data-action="cite" data-revision="${v.version}" ${label(l('Cite','引用')+' · '+tag)}>${ic('cite',18)}</button>
+    </div>
+    <p dir="auto">${esc(note)}</p></li>`;
+ }).join('');
+ const msg=h.phase==='loading'?l('Loading earlier versions…','正在加载历史版本…'):h.phase==='error'?
+   `${l('Some earlier versions could not be loaded.','部分历史版本暂时无法加载。')} <button data-action="retryHistory">${l('Try again','重试')}</button>`:'';
+ return `<ol class="revision-rows">${rows}</ol>${msg?`<div class="revision-msg" role="status">${msg}</div>`:''}`;
+}
+function versionPanel(p){
+ const h=ensureHistory(latestFor(p.id));
+ return `<section class="revision-panel" aria-labelledby="revisionTitle">
+  <div class="revision-head">
+   <h2 id="revisionTitle" tabindex="-1">${l('Version history','版本记录')}</h2>
+   <a href="${updateRoute(p)}">${ic('submitPaper',15)}${l('Update paper','更新论文')}</a>
+  </div>
+  <div id="revisionList">${versionRows(p,h)}</div>
+ </section>`;
 }
 function detail(p){
  const back=previous==='/saved';
@@ -214,14 +310,20 @@ function detail(p){
  <a class="back" href="#${back?'/saved':'/'}">${ic('left',16)}${back?l('Saved papers','收藏论文'):l('All papers','全部论文')}</a>
  <div class="detailgrid"><div class="detailbody">
  ${saveBtn(p)}${meta(p)}
+ ${editionNotice(p)}
  <h1 dir="auto">${esc(titleFor(p))}</h1>${zh&&!p.community?`<p class="origtitle" lang="en">${esc(p.title)}</p>`:''}
  <p class="by">${p.community?`<bdi>${esc(p.author)}</bdi>`:`<a href="#/about">${esc(p.author)}</a>`}</p>
  ${actions(p,true)}
+ <div class="revision-shortcuts">
+  <button data-action="versions">${l('Version history','版本记录')}${ic('down',15)}</button>
+  <a href="${updateRoute(p)}">${l('Update paper','更新论文')}${ic('right',15)}</a>
+ </div>
  <h2>${l('Abstract','摘要')}</h2>
  <div class="abstract">${body}</div>
  ${keywords?`<div class="tags">${keywords}</div>`:''}
  <dl>${p.msc.length?`<dt>MSC 2020</dt><dd>${p.msc.join(' · ')}</dd>`:`<dt>${l('Subject','学科')}</dt><dd>${esc(loc(p.topics[0]))}</dd>`}
- <dt>${l("Version","版本")}</dt><dd>v${p.version} · ${date(p)} · ${l("Preprint","预印本")}</dd></dl>
+ </dl>
+ ${versionPanel(p)}
  </div>${aside}</div></section>`
 }
 function outline(p){return `<nav class="outline" aria-label="${l('Table of contents','目录')}">${p.contents.map(([n,en,cn])=>`<a href="${readerRoute(p,n)}"><span>${l(en,cn)}</span><span>${n}</span></a>`).join('')}</nav>`}
@@ -234,10 +336,11 @@ function about(){
  <h2>${l('Submitting a paper','提交论文')}</h2>
  <p>${l('Submit a PDF with the permission of all authors. RoXiv adds a watermark to each page of the archive copy.','请在取得所有作者同意后提交 PDF。RoXiv 会为站内副本的每一页添加水印。')}
  ${MODERATED?l('Papers appear in the archive after approval.','稿件通过审核后会在论文库中公开。'):l('Successful submissions are immediately public. Editors can remove papers from the archive.','投稿成功后论文将立即公开，编辑可将论文下架。')}</p>
- <div class="actions"><a class="button primary" href="#/submit">${ic('submitPaper')}${l('Submit paper','投稿')}</a><a class="button" href="#/status">${l('Submission status','投稿进度')}</a></div>
+ <p>${l('To publish a revision, use the paper ID and private code from your receipt. The paper link opens the latest version. Version links and citations point to a specific manuscript.','使用论文编号和回执中的私密凭证即可上传修订稿。论文链接始终打开最新版，版本链接和引用则指向指定版本。')}</p>
+ <div class="actions"><a class="button primary" href="#/submit">${ic('submitPaper')}${l('Submit paper','投稿')}</a><a class="button" href="${updateRoute(shownPaper)}">${l('Update or withdraw','更新或撤回论文')}</a></div>
  <h2>Rowan Elwick</h2>
  <p>${l('The archive began with a paper by Rowan Elwick, a pen name for work on partial differential equations and fluid dynamics. The Couette flow manuscript describes the role of AI in its development on page 25.','本站最初收录的是署名 Rowan Elwick 的论文。这个笔名用于偏微分方程和流体力学领域的数学研究。Couette 流论文第 25 页说明了 AI 在推导、核验和写作中的作用。')}</p>
- <a class="button" href="#/abs/2612.0001">${ic('book')}RoXiv:2612.0001</a>
+ <a class="button" href="#/abs/2612.0001v1">${ic('book')}RoXiv:2612.0001v1</a>
  </div></section>`;
 }
 
@@ -254,7 +357,7 @@ function citation(p,format){
   title  = {${title}},
   year   = {${p.posted.slice(0,4)}},
   note   = {Preprint, RoXiv:${p.id}v${p.version}},
-  url    = {https://ro-xiv.github.io/${paperRoute(p)}}
+  url    = {https://ro-xiv.github.io/${versionRoute(p)}}
 }`
 }
 function showCite(p,format='bib'){
@@ -284,18 +387,32 @@ document.addEventListener('click',e=>{
  if(nav){reset();previous='/';if(location.hash===nav.hash){e.preventDefault();if(!['submit','status','manage'].includes(view))route();if(view==='archive')loadPapers();window.scrollTo(0,0)}}
  const btn=e.target.closest('[data-action]');if(!btn)return;
  const action=btn.dataset.action, key=btn.dataset.opt;
- const p=papers.find(p=>p.id===btn.closest('[data-id]')?.dataset.id);
+ const baseID=btn.closest('[data-id]')?.dataset.id;
+ const p=btn.dataset.revision?versionHistories.get(baseID)?.editions.get(+btn.dataset.revision):
+   shownPaper&&shownPaper.id===baseID?shownPaper:latestFor(baseID);
  switch(action){
- case 'retryCatalog':loadPapers();break;
+ case 'retryCatalog':versionHistories.delete(lookupID);loadPapers();break;
+ case 'versions':{
+   const target=$('#revisionTitle');
+   if(target){target.focus({preventScroll:true});target.scrollIntoView({block:'start'})}
+   break;
+ }
+ case 'retryHistory':{
+   const latest=latestFor(baseID);if(!latest||shownPaper?.id!==baseID)break;
+   versionHistories.delete(baseID);
+   $('#revisionList').innerHTML=versionRows(shownPaper,ensureHistory(latest));
+   break;
+ }
  case 'theme':doc.dataset.theme=theme()?'light':'dark';write('theme',doc.dataset.theme);shell();break;
  case 'language':zh=!zh;write('language',l('en','zh'));route(false);break;
  case 'save':{
+ if(!p)break;
  const has=saved.has(p.id);if(has)saved.delete(p.id);else saved.add(p.id);
  const durable=write('saved',JSON.stringify([...saved]));
  btn.setAttribute('aria-pressed',String(!has));btn.title=saveLabel(p);btn.setAttribute('aria-label',saveLabel(p));
  toast(has?l("Removed from saved","已取消收藏"):durable?l("Saved to this browser","已收藏在本浏览器"):l("Saved for this session","已收藏到当前会话"));
  if(view==='saved')results();break;}
- case 'cite':showCite(p);break;
+ case 'cite':if(p)showCite(p);break;
  case 'dismiss':$('#cite').close();break;
  case 'citeformat':showCite(citing,key);$('[data-action=citeformat][data-opt='+key+']').focus();break;
  case 'copy':copyCite();break;
@@ -316,17 +433,27 @@ document.addEventListener('keydown',e=>{
 let reader;
 function route(scroll=true){
  if(location.hash==='#main')history.replaceState(null,'','#/');
- const [path,qs]=(location.hash.slice(1)||'/').split('?'),[,section,id,page]=path.split('/');
- const p=papers.find(x=>x.id===id);
- if(reader&&section==='pdf'&&p===reader.p){reader.go(+page||1,false);return}
+ const [path,qs]=(location.hash.slice(1)||'/').split('?'),[,section,reference,page]=path.split('/');
+ const needsEntry=section==='abs'||section==='pdf';
+ const match=needsEntry&&/^(\d{4}\.\d{4,10})(?:v([1-9]\d{0,8}))?$/.exec(reference||'');
+ const id=match?.[1]||'', requested=Number(match?.[2]||0);
+ const latest=latestFor(id);
+ // Do not accidentally resolve a stable link to the original local edition
+ // while a new catalog request is in flight.
+ let p=null;
+ if(latest&&catalogState!=='loading'){
+   if(!requested||requested===latest.version)p=latest;
+   else if(requested<latest.version)p=ensureHistory(latest).editions.get(requested);
+ }
+ if(reader&&section==='pdf'&&p===reader.p&&reader.latest===latest?.version&&reader.state===catalogState){reader.go(+page||1,false);return}
  if(reader){reader.stop();reader=null}
  if($('#cite').open)$('#cite').close();
  const leavingForm=scroll&&['submit','status','manage'].includes(view);
- const needsEntry=section==='abs'||section==='pdf';
- const names={about:l('About','关于'),saved:l('Saved papers','收藏论文'),submit:l('Submit paper','投稿'),status:l('Submission status','投稿进度'),manage:l('Editor access','编辑入口'),lookup:l('Preprint','预印本')};
+ lookupID=id;shownPaper=p||null;
+ const names={about:l('About','关于'),saved:l('Saved papers','收藏论文'),submit:l('Submit paper','投稿'),status:l('Update or withdraw','更新或撤回论文'),manage:l('Editor access','编辑入口'),lookup:l('Preprint','预印本')};
  view=['about','saved','submit','status','manage'].includes(section)?section:needsEntry?(!p?'lookup':section==='pdf'?'reader':'paper'):'archive';
  document.body.classList.toggle('reading',view==='reader');
- document.title=(view==='reader'||view==='paper'?titleFor(p)+' · RoXiv':names[view]?names[view]+' · RoXiv':l('RoXiv — Mathematical preprints','RoXiv — 数学预印本'));
+ document.title=(view==='reader'||view==='paper'?titleFor(p)+' · RoXiv:'+versionID(p):names[view]?names[view]+' · RoXiv':l('RoXiv — Mathematical preprints','RoXiv — 数学预印本'));
  shell();
  if(scroll)window.scrollTo({top:0,behavior:'instant'});
  if(view==='about')about();
@@ -334,7 +461,7 @@ function route(scroll=true){
  else if(view==='status')renderStatus();
  else if(view==='manage')renderManage();
  else if(view==='lookup'){
-   if(scroll&&catalogState!=='loading')loadPapers();
+   if(scroll&&id&&catalogState!=='loading'&&(!latest||requested>latest.version))loadPapers();
    else paperLookup();
  }
  else if(view==='paper')detail(p);
@@ -354,7 +481,8 @@ function startReader(p,initial){
  let current=0,book=null,dead=false,scale=1,job=null,stamp=0,resizeTimer;
  const pageURL=n=>readerRoute(p,n);
  $('#main').innerHTML=`<section class="viewer">
- <header class="readhead"><a class="back" href="${paperRoute(p)}">${ic('left')}<span>${idLabel(p)}</span></a><div class="reader-title" dir="auto">${esc(p.title)}</div><a href="${downloadURL(p)}" download rel="noopener" class="button primary" ${label(l('Download PDF','下载 PDF'))}>${ic('download')}<span>${l('Download PDF','下载 PDF')}</span></a></header>
+ <header class="readhead"><a class="back" href="${versionRoute(p)}">${ic('left')}<span>${idLabel(p)}v${p.version}</span></a><div class="reader-title" dir="auto">${esc(p.title)}</div><a href="${downloadURL(p)}" download rel="noopener" class="button primary" ${label(l('Download PDF','下载 PDF'))}>${ic('download')}<span>${l('Download PDF','下载 PDF')}</span></a></header>
+ ${editionNotice(p,true)}
  <div class="readtools">${p.contents.length?'':'<span class="no-outline" aria-hidden="true"></span>'}<button class="iconbtn" id="toggleOutline" ${p.contents.length?'':'hidden disabled'} aria-expanded="false" ${label(l('Contents','目录'))}>${ic('list',20)}</button><div class="pagenav">
  <button class="iconbtn" id="prev" ${label(l('Previous page','上一页'))}>${ic('left')}</button>
  <input type="number" min="1" max="${p.pages}" aria-label="${l('Page','页码')}" id="currentPage" inputmode="numeric"> / ${p.pages}
@@ -381,7 +509,7 @@ function startReader(p,initial){
  }
  function onKey(e){if(e.target.tagName==='INPUT')return;
  if(e.key==='ArrowLeft')go(current-1);if(e.key==='ArrowRight')go(current+1);
- if(e.key==='Escape'){if(!$('#drawer').hidden)toggle(false);else location.hash=paperRoute(p)}}
+ if(e.key==='Escape'){if(!$('#drawer').hidden)toggle(false);else location.hash=versionRoute(p)}}
  function onResize(){clearTimeout(resizeTimer);resizeTimer=setTimeout(render,120)}
  window.addEventListener('resize',onResize);window.addEventListener('keydown',onKey);
  function failed(){if(dead)return;sheet.replaceChildren();msg.hidden=false;msg.innerHTML=`${l('The browser preview could not load.','浏览器预览暂时不可用。')} <a href="${downloadURL(p)}" target="_blank" rel="noopener">${l('Download PDF','下载 PDF')}</a>`}
@@ -411,26 +539,33 @@ function startReader(p,initial){
  book=await lib.getDocument({url:new URL(p.file+'.pdf',document.baseURI).href,isEvalSupported:false,enableXfa:false,disableRange:!!p.community}).promise;
  if(dead){book.destroy();return}render();
  }catch{failed()}})();
- return {p,go,stop(){dead=true;job?.cancel();book?.destroy();clearTimeout(resizeTimer);window.removeEventListener('resize',onResize);window.removeEventListener('keydown',onKey)}};
+ return {p,latest:latestFor(p.id)?.version,state:catalogState,go,stop(){dead=true;job?.cancel();book?.destroy();clearTimeout(resizeTimer);window.removeEventListener('resize',onResize);window.removeEventListener('keydown',onKey)}};
 }
+
 
 // The draft lives only in this tab's memory and survives a language switch.
 function renderSubmit(){
  if(activeReceipt)return renderReceipt(activeReceipt);
- const d=renderSubmit.draft ||= {};
- if(d.receipt){const receipt=d.receipt;delete renderSubmit.draft;renderReceipt(receipt);return}
- const subjects=[['Partial differential equations','偏微分方程'],['Fluid dynamics','流体力学'],['Analysis','分析学'],['Geometry and topology','几何与拓扑'],['Algebra and number theory','代数与数论'],['Probability and statistics','概率与统计'],['Applied mathematics','应用数学'],['Other','其他']];
- const action=MODERATED?l('Submit for review','提交审核'):l('Publish preprint','发布预印本');
+ renderPaperForm(renderSubmit.draft ||= {});
+}
+function renderPaperForm(d,session=null){
+ const revision=!!session,next=revision?d.baseVersion+1:1;
+ const subjects=[...archiveSubjects];
+ const action=revision?l('Publish v'+next,'发布 v'+next):MODERATED?l('Submit for review','提交审核'):l('Publish preprint','发布预印本');
  const upload='<svg class="icon" aria-hidden="true" width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>';
  const main=$('#main');
  main.innerHTML=`<section class="wrap subpage rx-submit">
-   <a class="back" href="#/">${ic('left',16)}${l('Back to archive','返回论文库')}</a>
+   ${revision?`<button type="button" class="back" id="rx-return">${ic('left',16)}${l('Back to paper management','返回论文管理')}</button>
+   <h1>${l('Publish a new version','发布新版本')}</h1>
+   <p class="rx-lead"><strong dir="ltr">RoXiv:${esc(d.id)}v${next}</strong> · ${l('Upload a revised PDF and review the details from v'+d.baseVersion+'. Earlier versions will remain public.','请上传修订后的 PDF，并核对从 v'+d.baseVersion+' 沿用的论文信息。历史版本仍会公开。')}</p>`:
+   `${rxHome()}
    <h1>${l('Submit a paper','上传论文')}</h1>
    <p class="rx-lead">${MODERATED?l('Your submission stays private until an editor approves it.','稿件通过编辑审核后，才会在论文库公开。'):l('Your preprint will appear in the public archive immediately after upload.','上传成功后，预印本将立即出现在公开论文库中。')}</p>
+   <a class="rx-link rx-existing" href="#/status">${l('Already published? Upload a new version','已有论文？上传新版本')}${ic('right',16)}</a>`}
    <form id="rx-upload" method="post" autocomplete="off">
     <fieldset>
      <div class="rx-entry">
-      <label for="rx-file">${l('Manuscript','论文原稿')}</label>
+      <label for="rx-file">${revision?l('Revised manuscript','修订稿'):l('Manuscript','论文原稿')}</label>
       <div class="rx-drop">
        <label for="rx-file" class="rx-picker">
         <span class="rx-icon">${upload}</span>
@@ -469,8 +604,14 @@ function renderSubmit(){
       <label class="rx-abstract" for="rx-abstract">${l('Abstract','摘要')}<span id="rx-count"></span></label>
       <textarea class="rx-control" name="abstract" id="rx-abstract" rows="6" required maxlength="4000" aria-describedby="rx-count"></textarea>
      </div>
+     ${revision?`<div class="rx-entry">
+      <label class="rx-abstract" for="rx-note">${l('Revision note (optional)','修订说明（选填）')}<span id="rx-note-count"></span></label>
+      <textarea class="rx-control" name="note" id="rx-note" rows="3" maxlength="500" aria-describedby="rx-note-count rx-note-help"></textarea>
+      <p class="rx-help" id="rx-note-help">${l('Briefly describe what changed. This note will appear in the public version history.','请简述本次修改。修订说明会显示在公开的版本历史中。')}</p>
+     </div>`:''}
      <label class="rx-permission"><input type="checkbox" name="consent" value="yes" required><span>${l('I have permission to publish this paper and authorize RoXiv to process the PDF and publish the watermarked copy.','我有权公开这篇论文，并同意由 RoXiv 处理 PDF、公开带水印的版本。')}</span></label>
      <p role="alert" id="rx-error" hidden></p>
+     ${revision?`<button type="button" class="rx-link" id="rx-recheck" hidden>${l('Recheck the latest version','重新查询最新版本')}</button>`:''}
      <div class="rx-send"><button class="button primary" type="submit">${action}${ic('right',16)}</button><span role="status"></span></div>
     </fieldset>
     <aside class="rx-notes">
@@ -480,7 +621,7 @@ function renderSubmit(){
       <p>${l('Our server checks your PDF and adds a RoXiv watermark and archive number to the left margin of every page. We keep only the watermarked PDF. Your local file stays unchanged.','服务器会检查 PDF，在每页左侧添加 RoXiv 水印和论文编号。网站仅保留带水印的 PDF，你设备上的原稿不变。')}</p>
       <p>${l('Anyone can download the published PDF. Check the names, links and document metadata before submitting.','论文公开后，任何人都可以下载带水印的 PDF。提交前请检查署名、链接和文档元数据。')}</p>
       <h2>${l('Your receipt','投稿回执')}</h2>
-      <p>${l('Save the private code on your receipt. Anyone with this code can withdraw the paper.','请妥善保存回执中的私密凭证。任何持有该凭证的人都能撤下论文。')}</p>
+      <p>${revision?l('The new version will appear immediately under the same paper ID. Keep using your original private code for future updates.','新版本会立即公开，论文编号保持不变。后续更新请继续使用原回执中的私密凭证。'):l('Save the private code on your receipt. Anyone with this code can publish new versions or withdraw all versions of the paper.','请妥善保存回执中的私密凭证。任何持有该凭证的人都能发布新版本或撤回这篇论文的全部版本。')}</p>
      </section>
     </aside>
    </form>
@@ -488,13 +629,22 @@ function renderSubmit(){
  const form=$('#rx-upload'), picker=$('#rx-file'), drop=$('.rx-drop'), remove=$('#rx-remove'), preview=$('#rx-preview');
  const error=$('#rx-error'), fileError=$('#rx-file-error'), submit=$('.rx-send button');
  const fields=['title','authors','subject','abstract','keywords'];
+ if(revision){
+  fields.push('note');
+  $('#rx-return').onclick=()=>closeRevision(session,false);
+  $('#rx-recheck').onclick=()=>closeRevision(session,true);
+ }
  for(const k of fields)form.elements[k].value=d[k]||'';
  form.elements.consent.checked=!!d.consent;
+ function updateCounts(){
+  $('#rx-count').textContent=(d.abstract||'').length+' / 4000';
+  if(revision)$('#rx-note-count').textContent=(d.note||'').length+' / 500';
+ }
  function remember(){
   for(const k of fields){const el=form.elements[k];d[k]=el.value;el.setCustomValidity('')}
   d.consent=form.elements.consent.checked;
-  $('#rx-count').textContent=d.abstract.length+' / 4000';
-  d.error=null;error.hidden=true;
+  updateCounts();
+  if(!d.blocked){d.error=null;error.hidden=true;if(revision)$('#rx-recheck').hidden=true}
  }
  const messages={
   oversize:l('Choose a PDF no larger than 8 MiB.','请选择不超过 8 MiB 的 PDF。'),
@@ -502,15 +652,18 @@ function renderSubmit(){
   one:l('Choose one PDF file.','请选择一份 PDF 文件。'),
   badpdf:l('Choose an unencrypted PDF without digital signatures, scripts or attachments.','请选择未加密、无数字签名、脚本或附件的有效 PDF。'),
   invalid:l('Check the paper details and confirm you have permission to publish.','请核对论文信息并确认你有权公开论文。'),
-  duplicate:l('This PDF has already been submitted. Check your earlier receipt.','这份 PDF 已提交过，请查看之前的回执。'),
+  stamped:l('Choose a fresh PDF without a RoXiv watermark. The public copy is already stamped.','请选择不带 RoXiv 水印的 PDF 原稿。请勿重新上传已加水印的公开版本。'),
+  stale:l('A newer version has been published. Recheck the paper before you revise it.','已有更新版本发布。请重新查询论文后再修订。'),
+  forbidden:l('This paper cannot be updated with this code. Recheck its status and your private code.','此凭证目前无法更新这篇论文，请重新核对论文状态和私密凭证。'),
+  duplicate:revision?l('This PDF has already been submitted. Choose a revised PDF.','这份 PDF 已提交过，请选择修订后的 PDF。'):l('This PDF has already been submitted. Check your earlier receipt.','这份 PDF 已提交过，请查看之前的回执。'),
   limit:l('Too many submissions. Please try again later.','提交次数过多，请稍后再试。'),
   unavailable:l('Submissions are temporarily closed. Try again later.','投稿服务暂时关闭，请稍后再试。'),
   busy:l('The archive is busy. Please try again in a moment.','服务繁忙，请稍后再试。'),
   server:l('The archive could not process the submission. Please try again later.','系统暂时无法处理投稿，请稍后重试。'),
-  network:l('We could not confirm receipt. Check your connection before retrying.','未能确认投稿结果。请检查网络连接后再试。')
+  network:revision?l('We could not confirm the update. Check the latest version before trying again.','未能确认更新结果，请先查询最新版本后再试。'):l('We could not confirm receipt. Check your connection before retrying.','未能确认投稿结果。请检查网络连接后再试。')
  };
  form.oninput=remember;form.onchange=remember;
- $('#rx-count').textContent=(d.abstract||'').length+' / 4000';
+ updateCounts();
  function paint(){
   if(!form.isConnected)return;
   const f=d.file;
@@ -529,7 +682,11 @@ function renderSubmit(){
    summary.textContent=l('Preview first page before watermarking','预览未加水印的首页');
    details.append(summary,d.canvas);preview.append(details);
   }
-  submit.disabled=!!(d.checking||d.sending);
+  if(revision){
+   $('#rx-return').disabled=!!d.sending;
+   $('#rx-recheck').hidden=!d.blocked&&d.error!=='network';
+  }
+  submit.disabled=!!(d.checking||d.sending||d.blocked);
   form.querySelector('fieldset').disabled=!!d.sending;
   form.setAttribute('aria-busy',String(!!d.sending));
   $('.rx-send span').textContent=d.sending?l('Uploading and adding the watermark…','正在上传并添加水印…'):d.checking?l('Checking PDF…','正在检查 PDF…'):'';
@@ -539,7 +696,7 @@ function renderSubmit(){
   if(d.sending)return;
   const f=files[0],seq=d.seq=(d.seq||0)+1;
   picker.value='';
-  Object.assign(d,{file:null,canvas:null,pages:0,checking:false,fileError:null,error:null});
+  Object.assign(d,{file:null,canvas:null,pages:0,checking:false,fileError:null,error:d.blocked?d.error:null});
   function reject(code){
    if(seq!==d.seq)return;
    d.file=null;d.fileError=code;d.checking=false;d.paint();
@@ -582,7 +739,7 @@ function renderSubmit(){
  drop.ondrop=e=>{e.preventDefault();drop.classList.remove('rx-over');choose([...e.dataTransfer.files])};
  form.onsubmit=async e=>{
   e.preventDefault();
-  if(d.sending||d.checking)return;
+  if(d.sending||d.checking||d.blocked||!form.isConnected)return;
   remember();
   if(!d.file){d.fileError=d.fileError||'one';d.paint();picker.focus();return}
   const data=new FormData();
@@ -592,127 +749,208 @@ function renderSubmit(){
    data.append(k,s);
   }
   if(!form.reportValidity())return;
+  if(revision){
+   data.append('id',d.id);
+   data.append('token',session.token);
+   data.append('baseVersion',String(d.baseVersion));
+  }
   data.append('consent','yes');data.append('pdf',d.file,'manuscript.pdf');
   d.sending=true;d.paint();
   const ctl=new AbortController(),timeout=setTimeout(()=>ctl.abort(),120000);
   let receipt;
   try{
-   const res=await fetch(SUBMIT_API+'/submit',{method:'POST',body:data,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:ctl.signal});
+   const res=await fetch(SUBMIT_API+(revision?'/revise':'/submit'),{method:'POST',body:data,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:ctl.signal});
    const json=await res.json().catch(()=>null);
-   if(res.ok&&json?.id&&json.token&&['pending','published'].includes(json.status))receipt=json;
-   else d.error=Object.hasOwn(messages,json?.code)?json.code:({409:'duplicate',413:'oversize',422:'badpdf',429:'limit',503:'busy'})[res.status]||'server';
+   const valid=revision?json?.id===d.id&&json.version===next&&json.status==='published':
+    isPaperId(json?.id)&&validCode(json.token)&&['pending','published'].includes(json.status);
+   if(res.ok&&valid)receipt={...json,version:next,token:revision?session.token:json.token};
+   else{
+    d.error=Object.hasOwn(messages,json?.code)?json.code:({403:'forbidden',404:'forbidden',409:revision?'stale':'duplicate',413:'oversize',422:'badpdf',429:'limit',503:'busy'})[res.status]||'server';
+    d.blocked=revision&&['stale','forbidden'].includes(d.error);
+   }
   }catch{d.error='network'}
   finally{clearTimeout(timeout);d.sending=false}
-  if(receipt){
-   renderSubmit.draft={receipt};
-   updateAfterWrite();
-   if($('#rx-upload')){delete renderSubmit.draft;renderReceipt(receipt)}
+  if(!receipt)return d.paint();
+  updateAfterWrite();
+  if(revision){
+   clearOldReceipt(d.id);
+   session.draft=null;session.row=null;session.receipt=receipt;
+   if(inAuthorView(session))renderReceipt(receipt,session);
+   else toast(l('Version v'+next+' published. Keep your original receipt.','v'+next+' 已发布，请保留原回执。'));
+  }else{
+   delete renderSubmit.draft;
+   activeReceipt=receipt;
+   if(view==='submit')renderReceipt(receipt);
    else toast(l('Submission received. Open Submit for your receipt.','投稿成功。请回到投稿页查看回执。'));
-  }else d.paint();
+  }
  };
 }
 
 // A receipt is kept only in this tab until it is dismissed or the page reloads.
 let activeReceipt=null;
+function clearOldReceipt(id){
+ if(activeReceipt?.id!==id)return;
+ activeReceipt=null;
+ if(view==='submit')renderSubmit();
+}
 const rxHome=()=>'<a class="back" href="#/">'+ic('left',16)+l('Back to archive','返回论文库')+'</a>';
 function updateAfterWrite(){
  if(catalogFetch)catalogFetch.then(()=>loadPapers());
  else loadPapers();
 }
-function renderReceipt(r){
- activeReceipt=r;
- const id=esc(r.id),key=esc(r.token);
- const link='https://ro-xiv.github.io/#/abs/'+r.id;
- const receipt=['RoXiv · '+l('Private submission receipt','私密投稿回执'),'RoXiv:'+r.id+'v1',link,'',l('Withdrawal code','撤稿凭证'),r.token,'https://ro-xiv.github.io/#/status',l('Keep this file private. Anyone with this code can withdraw this paper.','请勿分享此文件。持有凭证的人可以撤下论文。')].join('\n');
+function renderReceipt(r,session=null){
+ const id=r.id,pin=id+'v'+r.version,rev=!!session;
+ const root='https://ro-xiv.github.io/#/',manage='status?id='+id;
+ const warning=r.canWithdraw===true?
+   l('Anyone with this code can publish new versions or withdraw all versions of this paper.','持有凭证的人可以发布新版本或撤回这篇论文的全部版本。'):
+   l('Anyone with this code can publish new versions of this paper.','持有凭证的人可以为这篇论文发布新版本。');
+ const receipt=['RoXiv · '+l('Private submission receipt','私密投稿回执'),'RoXiv:'+pin,root+'abs/'+pin,root+'abs/'+id,'',l('Private author code','作者私密凭证'),r.token,root+manage,l('Keep this file private. ','请勿分享此文件。')+warning].join('\n');
  $('#main').innerHTML=`<section class="wrap subpage rx-submit rx-single" id="rx-receipt">
  ${rxHome()}
- <h1>${l('Your paper is public','论文已公开')}</h1>
- <p class="rx-lead">RoXiv:${id}v1　·　${Number(r.pages)} ${l(r.pages===1?'page':'pages','页')}</p>
+ <h1>${rev?l('Version v'+r.version+' is public','v'+r.version+' 已公开'):l('Your paper is public','论文已公开')}</h1>
+ <p class="rx-lead">RoXiv:${pin}　·　${Number(r.pages)} ${l(r.pages===1?'page':'pages','页')}</p>
  <div class="rx-panel">
- <h2>${l('Save your private receipt','请保存私密投稿回执')}</h2>
- <p>${l('Your withdrawal code disappears when you refresh or close this page. Anyone with this code can withdraw your paper. Keep it private.','刷新或关闭网页后，撤稿凭证会消失。任何持有凭证的人都能撤下论文，请勿分享。')}</p>
- <code class="rx-private" dir="ltr">${key}</code>
+ <h2>${rev?l('Your original code still works','原投稿凭证仍然有效'):l('Save your private receipt','请保存私密投稿回执')}</h2>
+ <p>${rev?l('Keep using this private code for future revisions. ','后续更新请继续使用这份私密凭证。'):l('Your private code disappears when you refresh or close this page. ','刷新或关闭网页后，私密凭证会消失。')}${warning}</p>
+ <code class="rx-private" dir="ltr">${esc(r.token)}</code>
  <div class="rx-buttons"><button class="button primary" id="rx-save">${ic('download')}${l('Save receipt','下载回执')}</button><button class="button" id="rx-copy">${ic('copy')}${l('Copy code','复制凭证')}</button></div>
  </div>
- <div class="rx-buttons"><a class="button" href="#/abs/${id}">${ic('book')}${l('View paper','查看论文')}</a><a class="button" href="${SUBMIT_API}/papers/${id}.pdf?download=1" rel="noreferrer">${ic('pdf')}${l('Watermarked PDF','带水印的 PDF')}</a>
- <button class="rx-link" id="rx-done">${l('Submit another paper','继续投稿')}</button></div>
+ <div class="rx-buttons"><a class="button" href="#/abs/${pin}">${ic('book')}${l('View v','查看 v')}${r.version}</a>
+ <a class="button" href="${SUBMIT_API}/papers/${pin}.pdf?download=1" rel="noreferrer">${ic('pdf')}${l('Watermarked PDF','带水印的 PDF')}</a>
+ <a class="rx-link" href="#/abs/${id}">${l('Latest version','最新版本')}</a></div>
+ <div class="rx-buttons">${rev?'':`<a class="rx-link" href="#/${manage}">${l('Manage this paper','管理此论文')}</a>`}
+ <button class="rx-link" id="rx-done">${rev?l('Close receipt','关闭回执'):l('Submit another paper','继续投稿')}</button></div>
  </section>`;
  window.scrollTo(0,0);
  $('#rx-save').onclick=()=>{
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([receipt+'\n'],{type:'text/plain;charset=utf-8'}));
-  a.download='RoXiv-'+r.id+'-private.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+  a.download='RoXiv-'+pin+'-private.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
  };
  $('#rx-copy').onclick=async()=>{try{await navigator.clipboard.writeText(r.token);toast(l('Code copied','凭证已复制'))}catch{toast(l('Select the code above to copy it.','请手动选中并复制上面的凭证。'))}};
  $('#rx-done').onclick=()=>{
-  if(!confirm(l('Have you saved your receipt? The withdrawal code will be cleared.','确定已经保存回执吗？继续投稿将清除当前撤稿凭证。')))return;
+  if(rev){authorSession=null;renderStatus();return}
+  if(!confirm(l('Have you saved your receipt? The private code will be cleared.','确定已经保存回执吗？继续投稿将清除当前私密凭证。')))return;
   activeReceipt=null;renderSubmit();
  };
 }
+
+// Only the paper ID is ever read from a URL. Author credentials stay in memory.
+const isPaperId=id=>typeof id==='string'&&/^\d{4}\.\d{4,10}$/.test(id);
+const validCode=token=>typeof token==='string'&&/^[\da-f]{42}$/.test(token);
+const barePaperId=value=>(value||'').trim().replace(/^roxiv\s*[:：]?\s*/i,'').replace(/v\d+$/i,'').trim();
+let authorSession=null;
+const inAuthorView=s=>authorSession===s&&view==='status'&&location.hash===s.hash;
+window.addEventListener('hashchange',()=>{if(authorSession?.hash!==location.hash)authorSession=null});
+function closeRevision(s,recheck){
+ const d=s.draft;
+ if(!d||d.sending||!inAuthorView(s))return;
+ if((d.file||d.note||['title','authors','abstract','subject','keywords'].some(k=>d[k]!==s.row[k]))&&
+   !confirm(l('Discard your unsent revision and return to paper management?','放弃尚未提交的修改，返回论文管理吗？')))return;
+ s.draft=null;
+ if(recheck||d.blocked)checkAuthor(s,false);
+ else renderStatus();
+ window.scrollTo(0,0);
+}
+async function checkAuthor(s,removing){
+ if(!inAuthorView(s)||s.busy)return;
+ if(removing&&(!s.confirming||s.row?.canWithdraw!==true||s.row.status==='withdrawn'))return;
+ const id=barePaperId(s.id),token=s.token.trim();
+ s.row=null;s.confirming=false;s.error=null;
+ if(!isPaperId(id)||!validCode(token)){s.error='match';renderStatus();return}
+ s.busy=removing?'withdraw':'check';s.id=id;s.token=token;renderStatus();
+ const data=new FormData();data.append('id',id);data.append('token',token);
+ const ctl=new AbortController(),timeout=setTimeout(()=>ctl.abort(),35000);
+ try{
+  const res=await fetch(SUBMIT_API+(removing?'/withdraw':'/receipt'),{method:'POST',body:data,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:ctl.signal});
+  if([403,404].includes(res.status)){s.error='match';return}
+  if(res.status===429){s.error='limit';return}
+  const row=await res.json();
+  if(!res.ok||row.id!==id||!['published','hidden','withdrawn'].includes(row.status))throw Error();
+  if(row.status==='published'&&(!Number.isSafeInteger(row.version)||row.version<1))throw Error();
+  if(row.status==='withdrawn'){
+   s.token='';
+   updateAfterWrite();
+  }
+  if(activeReceipt?.id===id&&(row.status!=='published'||row.version!==activeReceipt.version))clearOldReceipt(id);
+  s.row=row;
+ }catch{s.error='server'}
+ finally{
+  clearTimeout(timeout);s.busy=null;
+  if(inAuthorView(s))renderStatus();
+ }
+}
 function renderStatus(){
+ if(!authorSession||authorSession.hash!==location.hash){
+  const id=barePaperId(new URLSearchParams(location.hash.split('?')[1]).get('id'));
+  authorSession={hash:location.hash,id:isPaperId(id)?id:'',token:''};
+ }
+ const s=authorSession;
+ if(s.receipt)return renderReceipt(s.receipt,s);
+ if(s.draft)return renderPaperForm(s.draft,s);
  $('#main').innerHTML=`<section class="wrap subpage rx-submit rx-single">${rxHome()}
- <h1>${l('Submission status','查询投稿')}</h1>
- <p class="rx-lead">${l('Use the details on your private receipt to check a paper or withdraw it.','输入投稿回执上的编号和私密凭证，即可查看论文状态或撤稿。')}</p>
+ <h1>${l('Manage a paper','管理论文')}</h1>
+ <p class="rx-lead">${l('Use your private receipt to check the latest version or publish a revision under the same paper ID.','使用投稿回执中的私密凭证查看论文状态，或沿用原编号发布新版本。')}</p>
  <form id="rx-check" method="post" autocomplete="off">
- <div class="rx-entry"><label for="rx-id">${l('Paper ID','论文编号')}</label><input class="rx-control" type="text" id="rx-id" placeholder="2612.0001" maxlength="32" required spellcheck="false"></div>
- <div class="rx-entry"><label for="rx-token">${l('Withdrawal code','撤稿凭证')}</label><input class="rx-control" id="rx-token" type="password" autocomplete="off" maxlength="64" required spellcheck="false"></div>
+ <div class="rx-entry"><label for="rx-id">${l('Paper ID','论文编号')}</label><input class="rx-control" type="text" id="rx-id" placeholder="2612.0001" maxlength="32" required spellcheck="false" dir="ltr">
+ <p class="rx-help" id="rx-owner-help" hidden>${l('For this original archive paper, the site owner can get the private code from the ','这篇建站时收录的论文由站点所有者管理。请登录')}<a class="rx-link" href="${SUBMIT_API.slice(0,-4)}/admin" target="_blank" rel="noopener noreferrer">${l('editor dashboard','管理后台')}</a>${l('.','获取私密凭证。')}</p></div>
+ <div class="rx-entry"><label for="rx-token">${l('Private author code','作者私密凭证')}</label><input class="rx-control" id="rx-token" type="password" autocomplete="off" maxlength="64" required spellcheck="false" dir="ltr" aria-describedby="rx-token-help">
+ <p class="rx-help" id="rx-token-help">${l('Your original receipt works even if it was issued before version updates were available.','请使用首次投稿时的凭证。版本更新功能上线前签发的旧凭证仍然有效。')}</p></div>
  <button class="button primary" type="submit">${l('Check status','查询状态')}${ic('right',16)}</button></form>
  <p id="rx-msg" role="status" hidden></p><div id="rx-result" aria-live="polite"></div></section>`;
- const form=$('#rx-check'),result=$('#rx-result'),msg=$('#rx-msg');
- let seq=0;
- form.oninput=()=>{seq++;result.replaceChildren();msg.hidden=true};
- form.onsubmit=e=>{
-  e.preventDefault();
-  const id=$('#rx-id').value.trim().replace(/^roxiv\s*[:：]?\s*/i,'').replace(/v1$/i,'').trim(),token=$('#rx-token').value.trim();
-  const match=l('Check the paper ID and withdrawal code on your receipt.','请核对回执上的论文编号和撤稿凭证。');
-  const note=t=>{msg.textContent=t;msg.hidden=false};
-  result.replaceChildren();
-  if(!/^\d{4}\.\d{4,10}$/.test(id)||!(/^[\da-f]{42}$/.test(token)))return note(match);
-  async function check(removing){
-   const ticket=++seq;
-   result.replaceChildren();
-   note(removing?l('Withdrawing…','正在撤稿…'):l('Checking…','正在查询…'));
-   const data=new FormData();data.append('id',id);data.append('token',token);
-   const ctl=new AbortController(),timeout=setTimeout(()=>ctl.abort(),35000);
-   try{
-    const res=await fetch(SUBMIT_API+(removing?'/withdraw':'/receipt'),{method:'POST',body:data,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:ctl.signal});
-    const row=await res.json();
-    if(removing&&row.status==='withdrawn'){
-     if(activeReceipt?.id===id)activeReceipt=null;
-     updateAfterWrite();
-    }
-    if(!form.isConnected||ticket!==seq)return;
-    if(res.status===404)return note(match);
-    if(res.status===429)return note(l('Too many checks. Please try again later.','查询过于频繁，请稍后重试。'));
-    if(!res.ok||row.id!==id||!['published','hidden','withdrawn'].includes(row.status))throw Error();
-    const live=row.status==='published',gone=row.status==='withdrawn';
-    const title=live?l('Public','已公开'):gone?l('Withdrawn','已撤稿'):l('Hidden by an editor','已由管理员下架');
-    msg.hidden=true;
-    result.innerHTML=`<section class="rx-panel"><h2>${title} · RoXiv:${esc(id)}</h2>
-    <p dir="auto">${gone?l('This paper has been withdrawn. The archive no longer serves its PDF.','论文已撤回，本站不再提供这份 PDF。'):esc(row.title)}</p>
-    ${!gone?`<div class="rx-buttons">${live?`<a class="button" href="#/abs/${esc(id)}">${l('View paper','查看论文')}</a>`:''}<button class="rx-link" id="rx-ask">${l('Withdraw paper','申请撤稿')}</button></div>
-    <div id="rx-confirm" hidden><p>${l('This permanently removes the paper from RoXiv. Copies people already downloaded will remain.','撤稿将永久移除本站的这篇论文，无法恢复。已被他人下载的副本不会被收回。')}</p>
-    <div class="rx-buttons"><button class="button" id="rx-cancel">${l('Cancel','取消')}</button><button class="button primary" id="rx-remove-paper">${l('Permanently withdraw','确认永久撤稿')}</button></div></div>`:''}</section>`;
-    if(!gone){
-     const ask=$('#rx-ask'),panel=$('#rx-confirm');
-     ask.onclick=()=>{ask.hidden=true;panel.hidden=false;$('#rx-cancel').focus()};
-     $('#rx-cancel').onclick=()=>{ask.hidden=false;panel.hidden=true;ask.focus()};
-     $('#rx-remove-paper').onclick=()=>check(true);
-    }else $('#rx-token').value='';
-   }catch{if(form.isConnected&&ticket===seq)note(l('Status unavailable. Try checking again in a moment.','暂时无法获取状态，请稍后重新查询。'))}
-   finally{clearTimeout(timeout)}
-  }
-  check(false);
+ const form=$('#rx-check'),id=$('#rx-id'),token=$('#rx-token'),result=$('#rx-result'),msg=$('#rx-msg');
+ id.value=s.id;token.value=s.token;
+ id.disabled=token.disabled=$('#rx-check button').disabled=!!s.busy;
+ const ownerHelp=()=>{$('#rx-owner-help').hidden=barePaperId(id.value)!=='2612.0001'};
+ ownerHelp();
+ const read=()=>{s.id=id.value;s.token=token.value;ownerHelp()};
+ form.oninput=()=>{
+  if(s.busy)return;
+  read();s.row=null;s.confirming=false;s.error=null;result.replaceChildren();msg.hidden=true;
  };
+ form.onsubmit=e=>{e.preventDefault();if(!s.busy){read();return checkAuthor(s,false)}};
+ const messages={
+  match:l('Check the paper ID and private code on your receipt.','请核对回执上的论文编号和私密凭证。'),
+  limit:l('Too many checks. Please try again later.','查询过于频繁，请稍后重试。'),
+  server:l('Status unavailable. Try checking again in a moment.','暂时无法获取状态，请稍后重新查询。'),
+  withdraw:l('Withdrawing…','正在撤稿…'),check:l('Checking…','正在查询…')
+ };
+ if(s.busy||s.error){msg.hidden=false;msg.textContent=messages[s.busy||s.error];return}
+ const row=s.row;
+ if(!row)return;
+ const live=row.status==='published',gone=row.status==='withdrawn',canWithdraw=row.canWithdraw===true&&!gone;
+ const title=live?l('Public','已公开'):gone?l('Withdrawn','已撤稿'):l('Hidden by an editor','已由管理员下架');
+ result.innerHTML=`<section class="rx-panel"><h2>${title} · RoXiv:${row.id}${live?'v'+row.version:''}</h2>
+ <p dir="auto">${gone?l('All versions have been withdrawn. The archive no longer serves these PDFs.','全部版本已撤回，本站不再提供这些 PDF。'):esc(row.title)}</p>
+ ${live?`<p class="rx-help">${l('A revision keeps the same ID. All previous versions stay available.','修订后论文编号不变，所有历史版本仍然公开。')}</p>`:''}
+ ${live||canWithdraw?`<div class="rx-buttons">
+ ${live?`<button class="button primary" id="rx-revise">${ic('submitPaper',16)}${l('Upload v','上传 v')}${row.version+1}</button>
+ <a class="button" href="#/abs/${row.id}">${l('View paper','查看论文')}</a>`:''}
+ ${canWithdraw?`<button class="rx-link" id="rx-ask">${l('Withdraw all versions','撤回全部版本')}</button>`:''}</div>`:''}
+ ${canWithdraw?`<div id="rx-confirm" hidden><p>${l('This permanently removes all versions of the paper from RoXiv. Copies people already downloaded will remain.','撤稿将永久移除本站的这篇论文及其全部历史版本，无法恢复。已被他人下载的副本不会被收回。')}</p>
+ <div class="rx-buttons"><button class="button" id="rx-cancel">${l('Cancel','取消')}</button><button class="button primary" id="rx-remove-paper">${l('Permanently withdraw all versions','确认永久撤回全部版本')}</button></div></div>`:''}</section>`;
+ if(live)$('#rx-revise').onclick=()=>{
+  if(!inAuthorView(s)||s.row!==row||s.busy)return;
+  const {id,title,authors,abstract,keywords,subject,version}=row;
+  s.draft={id,title,authors,abstract,keywords,subject,baseVersion:version,note:''};
+  s.confirming=false;renderStatus();window.scrollTo(0,0);
+ };
+ if(canWithdraw){
+  const ask=$('#rx-ask'),panel=$('#rx-confirm');
+  const show=on=>{ask.hidden=s.confirming=on;panel.hidden=!on};
+  show(!!s.confirming);
+  ask.onclick=()=>{show(true);$('#rx-cancel').focus()};
+  $('#rx-cancel').onclick=()=>{show(false);ask.focus()};
+  $('#rx-remove-paper').onclick=()=>checkAuthor(s,true);
+ }
 }
 function renderManage(){
  $('#main').innerHTML=`<section class="wrap subpage rx-submit rx-single">${rxHome()}
  <h1>${l('Editor access','编辑入口')}</h1>
- <p class="rx-lead">${l('The archive owner can take down or restore submissions. Taking a paper down also disables its public PDF link.','管理员可下架或恢复读者投稿。下架后，论文将从公开目录移除，原 PDF 链接也会失效。')}</p>
+ <p class="rx-lead">${l('The archive owner can take down or restore submissions and access the private code for RoXiv:2612.0001. Taking a paper down disables all public versions.','管理员可下架或恢复读者投稿，并获取 RoXiv:2612.0001 的更新凭证。下架后，论文及全部版本的 PDF 均不再公开。')}</p>
  <div class="rx-panel"><h2>${l('Manage submissions','管理投稿')}</h2><p>${l('Sign in with the account that owns the archive. Readers and authors do not need to sign in.','请用站点所有者的账号登录管理后台。阅读和投稿无需登录。')}</p>
  <div class="rx-buttons"><a class="button primary" href="${SUBMIT_API.slice(0,-4)}/admin" target="_blank" rel="noopener noreferrer">${l('Open editor dashboard','进入管理后台')}${ic('right',16)}</a>
- <a class="rx-link" href="#/status">${l('Author withdrawal','作者撤稿')}</a></div></div></section>`;
+ <a class="rx-link" href="#/status">${l('Manage a paper','管理论文')}</a></div></div></section>`;
 }
 
 route();
 loadPapers();
-
