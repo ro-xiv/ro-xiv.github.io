@@ -19,7 +19,7 @@ function catalogText(value,max){
  if(typeof value!=='string')return '';
  return Array.from(value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/gu,'').trim()).slice(0,max).join('');
 }
-function catalogEntry(raw){
+function catalogEntry(raw,mirrored=false){
  if(!raw || typeof raw.id!=='string' || !/^\d{4}\.\d{4,10}$/.test(raw.id))return;
  if(typeof raw.posted!=='string'||!/^\d{4}-\d\d-\d\d$/.test(raw.posted)||!Number.isFinite(Date.parse(raw.posted)))return;
  const version=raw.version===undefined?1:Number(raw.version);
@@ -37,36 +37,90 @@ function catalogEntry(raw){
  const summary=body.replace(/\s+/g,' '),cut=Array.from(summary);
  const excerpt=cut.length<230?summary:cut.slice(0,226).join('').replace(/\s+\S{0,15}$/,'')+'…';
  return {community:true,id,version,note,posted,pages,title,zhTitle:title,author,
-   file:SUBMIT_API+'/papers/'+id+'v'+version,citeKey:'RoXiv'+id.replace('.','')+'v'+version,
+   mirrored,file:(mirrored?'./archive/':SUBMIT_API+'/papers/')+id+'v'+version,citeKey:'RoXiv'+id.replace('.','')+'v'+version,
    topics:[[subject,archiveSubjects.get(subject)||subject]],keywords:keys.map(k=>[k,k]),
    summary:[excerpt,excerpt],abstract:[body,body],abstractEnd:[],msc:[],contents:[]};
 }
-let catalogState='loading',catalogFetch=null,partialCatalog=false;
+let catalogState='loading',catalogFetch=null;
+// One same-origin snapshot contains the full public history. No submission
+// service request is needed to search, read, cite or download a mirrored edition.
+const corrections=new Map(); // public changes in this tab before the next Pages build
+let lookupFailed=false;
+async function getJSON(url,ms){
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
+ try{
+   const res=await fetch(url,{cache:'no-store',credentials:'omit',redirect:'error',signal:ctl.signal});
+   if(!res.ok)throw Error();
+   return await res.json();
+ }finally{clearTimeout(timer)}
+}
+function indexArchive(data,mirrored){
+ if(!Array.isArray(data?.papers)||(mirrored&&!Array.isArray(data.versions)))throw Error();
+ const archive=new Map(localByID),editions=new Map();
+ function add(p){
+   if(!p)throw Error();
+   if(!editions.has(p.id))editions.set(p.id,new Map());
+   editions.get(p.id).set(p.version,p);
+ }
+ localPapers.forEach(add);
+ if(mirrored)for(const raw of data.versions)add(catalogEntry(raw,true));
+ for(const raw of data.papers){
+   const p=catalogEntry(raw,mirrored);
+   if(!p)throw Error();
+   const list=editions.get(p.id);
+   if(mirrored&&(!list?.has(p.version)||list.size!==p.version))throw Error();
+   add(p);
+   archive.set(p.id,p);
+ }
+ return {archive,editions};
+}
 function loadPapers(){
  if(catalogFetch)return catalogFetch;
  catalogState='loading';
- const ctl=new AbortController();
- const timeout=setTimeout(()=>ctl.abort(),40000);
+ lookupFailed=false;
  catalogFetch=(async()=>{
    try{
-     const response=await fetch(SUBMIT_API+'/papers',{cache:'no-store',credentials:'omit',signal:ctl.signal});
-     if(!response.ok)throw Error();
-     const payload=await response.json();
-     if(!Array.isArray(payload?.papers))throw Error();
-     const archive=new Map(localPapers.map(p=>[p.id,p]));
-     partialCatalog=false;
-     for(const raw of payload.papers){
-       const p=catalogEntry(raw);
-       if(!p){partialCatalog=true;continue}
-       if((archive.get(p.id)?.version||0)<p.version)archive.set(p.id,p);
+     let snapshot;
+     try{
+       snapshot=indexArchive(await getJSON('./archive/catalog.json',15000),true);
+     }catch{
+       // Recovery for a missing mirror, including a branch-only deployment.
+       snapshot=indexArchive(await getJSON(SUBMIT_API+'/papers',15000),false);
      }
+     const {archive,editions}=snapshot;
+     const pending=new Map(corrections);
+     // A receipt or a newly shared, as-yet unmirrored version may be live already.
+     const requested=Number(location.hash.split('/')[2]?.match(/v(\d+)$/)?.[1]||1);
+     if(view==='lookup'&&lookupID&&!pending.has(lookupID)&&requested>(archive.get(lookupID)?.version||0)){
+       pending.set(lookupID,requested);
+     }
+     await Promise.all([...pending].map(async([id,version])=>{
+       if(!version){archive.delete(id);editions.delete(id);return}
+       if((archive.get(id)?.version||0)>=version){corrections.delete(id);return}
+       try{
+         const data=await getJSON(SUBMIT_API+'/papers/'+id,9000);
+         if(!Array.isArray(data?.versions))throw Error();
+         const list=editions.get(id)||new Map();
+         for(const raw of data.versions){
+           const p=catalogEntry(raw);
+           if(!p||p.id!==id)throw Error();
+           if(!list.has(p.version))list.set(p.version,p);
+         }
+         if(list.has(version)&&list.has(list.size)){
+           archive.set(id,list.get(list.size));
+           editions.set(id,list);
+           corrections.set(id,list.size);
+         }
+       }catch{if(id===lookupID)lookupFailed=true}
+     }));
      papers=[...archive.values()];
-     for(const [id,h] of versionHistories){
-       if(archive.get(id)?.version!==h.latest||h.phase==='error')versionHistories.delete(id);
+     versionHistories.clear();
+     for(const p of papers){
+       const list=editions.get(p.id);
+       if(list?.size===p.version)versionHistories.set(p.id,{latest:p.version,editions:list,phase:'ready'});
      }
      catalogState='ready';
    }catch{catalogState='offline';if(!papers.length)papers=localPapers.slice()}
-   finally{clearTimeout(timeout)}
  })().then(()=>{
    catalogFetch=null;
    if(view==='archive'||view==='saved'){renderFilters();results()}
@@ -77,8 +131,7 @@ function loadPapers(){
  else if(view==='lookup')paperLookup();
  return catalogFetch;
 }
-// Authoritative latest versions live in the catalog. Fetch the full history
-// only for a multi-version detail page or an older version-specific link.
+// Only an edition served by the live fallback can lack an indexed history.
 function ensureHistory(latest){
  const id=latest.id;
  const known=versionHistories.get(id);
@@ -114,7 +167,7 @@ function ensureHistory(latest){
 }
 function paperLookup(){
  const phase=versionHistories.get(lookupID)?.phase;
- const loading=catalogState==='loading'||phase==='loading',error=catalogState==='offline'||partialCatalog||phase==='error';
+ const loading=catalogState==='loading'||phase==='loading',error=lookupFailed||catalogState==='offline'||phase==='error';
  const title=loading?l('Loading preprint…','正在加载论文…'):error?l('Could not load this preprint','论文暂时无法加载'):l('This version is unavailable','此版本当前未公开');
  const hint=error?l('Check your connection and try again.','请检查网络连接后重试。'):l('Check the paper ID and version. Only published papers appear in the archive.','请核对论文编号和版本。论文库仅展示已公开的论文。');
  const latest=latestFor(lookupID);
@@ -122,7 +175,7 @@ function paperLookup(){
 }
 function catalogNote(){
  if(catalogState==='loading')return '';
- if(catalogState==='ready'&&!partialCatalog)return '';
+ if(catalogState==='ready')return '';
  return `<div class="catalog-note" role="status"><span>${l('Some published papers could not be loaded.','部分已公开的论文暂时无法加载。')}</span><button data-action="retryCatalog">${l('Try again','重试')}</button></div>`;
 }
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
@@ -177,7 +230,7 @@ const titleFor=p=>zh?p.zhTitle:p.title;
 function saveLabel(p){return saved.has(p.id)?l('Remove from saved','取消收藏'):l('Save paper','收藏论文')}
 function saveBtn(p){return `<button class="iconbtn save" data-action="save" aria-pressed="${saved.has(p.id)}" ${label(saveLabel(p))}>${ic('bookmark',23)}</button>`}
 function meta(p){return `<div class="meta"><a class="identifier" href="${versionRoute(p)}">${idLabel(p)}<span>v${p.version}</span></a><i></i><time datetime="${p.posted}">${date(p)}</time><i></i><span>${p.pages}${l(p.pages===1?' page':' pages',' 页')}</span></div>`}
-function downloadURL(p){return esc(p.file+'.pdf'+(p.community?'?download=1':''))}
+function downloadURL(p){return esc(p.file+'.pdf'+(p.community&&!p.mirrored?'?download=1':''))}
 function actions(p,detail=false){return `<div class="actions">
  <a href="${readerRoute(p)}" class="button primary">${ic('pdf',17)}${l('Read PDF','阅读 PDF')}</a>
  ${p.community?'':`<a class="button" href="${p.file}.tex" download ${label(l('Download LaTeX source','下载 LaTeX 源码'))}>${ic('code')}LaTeX</a>`}
@@ -258,7 +311,7 @@ function editionNotice(p,reading=false){
  const latest=latestFor(p.id);
  if(!latest)return '';
  const older=p.version<latest.version;
- if(!older&&catalogState==='ready'&&!partialCatalog)return '';
+ if(!older&&catalogState==='ready')return '';
  const prefix=older?l('You’re reading an earlier version','正在阅读旧版本')+' · v'+p.version:
     l('Could not check for newer versions.','暂时无法确认是否有更新版本。');
  const action=older?`<a href="${reading?readerRoute(latest):paperRoute(latest)}">${l('Open latest','查看最新版')} v${latest.version}${ic('right',15)}</a>`:
@@ -267,7 +320,7 @@ function editionNotice(p,reading=false){
 }
 function versionRows(p,h){
  const rows=[...h.editions.values()].sort((a,b)=>b.version-a.version).map(v=>{
-   const current=p.version===v.version,isLatest=h.latest===v.version&&catalogState==='ready'&&!partialCatalog;
+   const current=p.version===v.version,isLatest=h.latest===v.version&&catalogState==='ready';
    const badge=isLatest?l('Latest','最新版'):current?l('Viewing','当前阅读'):'';
    const note=v.note||(v.version===1?l('First submission','首次投稿'):l('Revised manuscript','修订稿'));
    const tag='v'+v.version;
@@ -335,7 +388,7 @@ function about(){
  <p>${l('The authors retain their rights to their work. Posting a preprint does not imply peer review or endorsement by RoXiv.','作者保留作品权利。收录预印本不代表论文通过同行评审，也不代表 RoXiv 认可文中结论。')}</p>
  <h2>${l('Submitting a paper','提交论文')}</h2>
  <p>${l('Submit a PDF with the permission of all authors. RoXiv adds a watermark to each page of the archive copy.','请在取得所有作者同意后提交 PDF。RoXiv 会为站内副本的每一页添加水印。')}
- ${MODERATED?l('Papers appear in the archive after approval.','稿件通过审核后会在论文库中公开。'):l('Successful submissions are immediately public. Editors can remove papers from the archive.','投稿成功后论文将立即公开，编辑可将论文下架。')}</p>
+ ${MODERATED?l('Papers appear in the archive after approval.','稿件通过审核后会在论文库中公开。'):l('Papers are public after submission. The reading site syncs new versions and removals periodically. Editors can remove papers.','投稿成功后论文立即公开。阅读站定期同步新版本和下架操作。')}</p>
  <p>${l('To publish a revision, use the paper ID and private code from your receipt. The paper link opens the latest version. Version links and citations point to a specific manuscript.','使用论文编号和回执中的私密凭证即可上传修订稿。论文链接始终打开最新版，版本链接和引用则指向指定版本。')}</p>
  <div class="actions"><a class="button primary" href="#/submit">${ic('submitPaper')}${l('Submit paper','投稿')}</a><a class="button" href="${updateRoute(shownPaper)}">${l('Update or withdraw','更新或撤回论文')}</a></div>
  <h2>Rowan Elwick</h2>
@@ -560,7 +613,7 @@ function renderPaperForm(d,session=null){
    <p class="rx-lead"><strong dir="ltr">RoXiv:${esc(d.id)}v${next}</strong> · ${l('Upload a revised PDF and review the details from v'+d.baseVersion+'. Earlier versions will remain public.','请上传修订后的 PDF，并核对从 v'+d.baseVersion+' 沿用的论文信息。历史版本仍会公开。')}</p>`:
    `${rxHome()}
    <h1>${l('Submit a paper','上传论文')}</h1>
-   <p class="rx-lead">${MODERATED?l('Your submission stays private until an editor approves it.','稿件通过编辑审核后，才会在论文库公开。'):l('Your preprint will appear in the public archive immediately after upload.','上传成功后，预印本将立即出现在公开论文库中。')}</p>
+   <p class="rx-lead">${MODERATED?l('Your submission stays private until an editor approves it.','稿件通过编辑审核后，才会在论文库公开。'):l('Your paper becomes public on upload. The reading site updates on the next successful sync.','上传成功后论文立即公开，阅读站将在下次同步成功后更新。')}</p>
    <a class="rx-link rx-existing" href="#/status">${l('Already published? Upload a new version','已有论文？上传新版本')}${ic('right',16)}</a>`}
    <form id="rx-upload" method="post" autocomplete="off">
     <fieldset>
@@ -621,7 +674,7 @@ function renderPaperForm(d,session=null){
       <p>${l('Our server checks your PDF and adds a RoXiv watermark and archive number to the left margin of every page. We keep only the watermarked PDF. Your local file stays unchanged.','服务器会检查 PDF，在每页左侧添加 RoXiv 水印和论文编号。网站仅保留带水印的 PDF，你设备上的原稿不变。')}</p>
       <p>${l('Anyone can download the published PDF. Check the names, links and document metadata before submitting.','论文公开后，任何人都可以下载带水印的 PDF。提交前请检查署名、链接和文档元数据。')}</p>
       <h2>${l('Your receipt','投稿回执')}</h2>
-      <p>${revision?l('The new version will appear immediately under the same paper ID. Keep using your original private code for future updates.','新版本会立即公开，论文编号保持不变。后续更新请继续使用原回执中的私密凭证。'):l('Save the private code on your receipt. Anyone with this code can publish new versions or withdraw all versions of the paper.','请妥善保存回执中的私密凭证。任何持有该凭证的人都能发布新版本或撤回这篇论文的全部版本。')}</p>
+      <p>${revision?l('The new version is published under the same paper ID. The reading site updates on the next sync. Keep using your original private code for future updates.','新版本立即公开，编号不变，阅读站稍后同步。后续更新请继续使用原回执中的私密凭证。'):l('Save the private code on your receipt. Anyone with this code can publish new versions or withdraw all versions of the paper.','请妥善保存回执中的私密凭证。任何持有该凭证的人都能发布新版本或撤回这篇论文的全部版本。')}</p>
      </section>
     </aside>
    </form>
@@ -771,7 +824,7 @@ function renderPaperForm(d,session=null){
   }catch{d.error='network'}
   finally{clearTimeout(timeout);d.sending=false}
   if(!receipt)return d.paint();
-  updateAfterWrite();
+  if(receipt.status==='published')updateAfterWrite(receipt.id,receipt.version);
   if(revision){
    clearOldReceipt(d.id);
    session.draft=null;session.row=null;session.receipt=receipt;
@@ -794,7 +847,8 @@ function clearOldReceipt(id){
  if(view==='submit')renderSubmit();
 }
 const rxHome=()=>'<a class="back" href="#/">'+ic('left',16)+l('Back to archive','返回论文库')+'</a>';
-function updateAfterWrite(){
+function updateAfterWrite(id,version){
+ corrections.set(id,version);
  if(catalogFetch)catalogFetch.then(()=>loadPapers());
  else loadPapers();
 }
@@ -869,7 +923,7 @@ async function checkAuthor(s,removing){
   if(row.status==='published'&&(!Number.isSafeInteger(row.version)||row.version<1))throw Error();
   if(row.status==='withdrawn'){
    s.token='';
-   updateAfterWrite();
+   updateAfterWrite(id,0);
   }
   if(activeReceipt?.id===id&&(row.status!=='published'||row.version!==activeReceipt.version))clearOldReceipt(id);
   s.row=row;
@@ -920,13 +974,13 @@ function renderStatus(){
  const live=row.status==='published',gone=row.status==='withdrawn',canWithdraw=row.canWithdraw===true&&!gone;
  const title=live?l('Public','已公开'):gone?l('Withdrawn','已撤稿'):l('Hidden by an editor','已由管理员下架');
  result.innerHTML=`<section class="rx-panel"><h2>${title} · RoXiv:${row.id}${live?'v'+row.version:''}</h2>
- <p dir="auto">${gone?l('All versions have been withdrawn. The archive no longer serves these PDFs.','全部版本已撤回，本站不再提供这些 PDF。'):esc(row.title)}</p>
+ <p dir="auto">${gone?l('All versions have been withdrawn. The reading site updates on the next successful sync.','全部版本已撤回，阅读站将在下次同步成功后移除这些 PDF。'):esc(row.title)}</p>
  ${live?`<p class="rx-help">${l('A revision keeps the same ID. All previous versions stay available.','修订后论文编号不变，所有历史版本仍然公开。')}</p>`:''}
  ${live||canWithdraw?`<div class="rx-buttons">
  ${live?`<button class="button primary" id="rx-revise">${ic('submitPaper',16)}${l('Upload v','上传 v')}${row.version+1}</button>
  <a class="button" href="#/abs/${row.id}">${l('View paper','查看论文')}</a>`:''}
  ${canWithdraw?`<button class="rx-link" id="rx-ask">${l('Withdraw all versions','撤回全部版本')}</button>`:''}</div>`:''}
- ${canWithdraw?`<div id="rx-confirm" hidden><p>${l('This permanently removes all versions of the paper from RoXiv. Copies people already downloaded will remain.','撤稿将永久移除本站的这篇论文及其全部历史版本，无法恢复。已被他人下载的副本不会被收回。')}</p>
+ ${canWithdraw?`<div id="rx-confirm" hidden><p>${l('This permanently removes all versions of the paper from RoXiv. The reading site updates after the next successful sync. Previously downloaded copies will remain.','撤稿将永久移除本站的这篇论文及其全部历史版本，无法恢复。阅读站将在下次同步成功后移除文件。已下载的副本不会被收回。')}</p>
  <div class="rx-buttons"><button class="button" id="rx-cancel">${l('Cancel','取消')}</button><button class="button primary" id="rx-remove-paper">${l('Permanently withdraw all versions','确认永久撤回全部版本')}</button></div></div>`:''}</section>`;
  if(live)$('#rx-revise').onclick=()=>{
   if(!inAuthorView(s)||s.row!==row||s.busy)return;
@@ -946,7 +1000,7 @@ function renderStatus(){
 function renderManage(){
  $('#main').innerHTML=`<section class="wrap subpage rx-submit rx-single">${rxHome()}
  <h1>${l('Editor access','编辑入口')}</h1>
- <p class="rx-lead">${l('The archive owner can take down or restore submissions and access the private code for RoXiv:2612.0001. Taking a paper down disables all public versions.','管理员可下架或恢复读者投稿，并获取 RoXiv:2612.0001 的更新凭证。下架后，论文及全部版本的 PDF 均不再公开。')}</p>
+ <p class="rx-lead">${l('The archive owner can take down or restore submissions and access the private code for RoXiv:2612.0001. Taking down a paper hides all its versions on the reading site after the next successful sync.','管理员可下架或恢复读者投稿，并获取 RoXiv:2612.0001 的更新凭证。下架后，阅读站将在下次同步成功后移除论文及其全部版本的 PDF。')}</p>
  <div class="rx-panel"><h2>${l('Manage submissions','管理投稿')}</h2><p>${l('Sign in with the account that owns the archive. Readers and authors do not need to sign in.','请用站点所有者的账号登录管理后台。阅读和投稿无需登录。')}</p>
  <div class="rx-buttons"><a class="button primary" href="${SUBMIT_API.slice(0,-4)}/admin" target="_blank" rel="noopener noreferrer">${l('Open editor dashboard','进入管理后台')}${ic('right',16)}</a>
  <a class="rx-link" href="#/status">${l('Manage a paper','管理论文')}</a></div></div></section>`;
